@@ -1,19 +1,10 @@
 # Notices
 
-This repository imports and wraps two existing local projects:
+This repository keeps the vendored project `garmin-weight-sync`.
 
-- `garmin-activity-sync`
-- `garmin-weight-sync`
+Its README states MIT licensing. Keep that notice when publishing derived work.
 
-The imported projects' README files state MIT licensing. Keep their notices and
-documentation when publishing derived work.
+The tool logs into Xiaomi / Mi Fitness and Garmin Connect for personal weight sync.
+It is meant for personal or small private use.
 
-This project uses Garmin Connect and Xiaomi/Mi Fitness automation. It is best
-suited to personal or small private deployments.
-
-The public default login mode is local username/password auth. Private
-deployments can opt into an external account provider through environment
-configuration.
-
-Runtime credentials, OAuth sessions, SQLite databases, FIT files, logs, and
-generated reports are deployment data, not source files.
+Runtime credentials, OAuth sessions, FIT files, and logs are deployment data, not source files.

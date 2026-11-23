@@ -18,25 +18,12 @@ runtime/
 *.tcx
 *.zip
 
-# Uploaded source archive
-garmin-sync.zip
-
-# Imported project private data
-garmin-activity-sync/config.json
-garmin-activity-sync/data/
-garmin-activity-sync/logs/
-garmin-activity-sync/.garth/
-garmin-activity-sync/.garminconnect/
-
 garmin-weight-sync/users.json
 garmin-weight-sync/config/
 garmin-weight-sync/data/
 garmin-weight-sync/.garth/
 garmin-weight-sync/.garminconnect/
 garmin-weight-sync/garmin-fit/
-
-# Imported project caches/builds
-garmin-activity-sync/**/__pycache__/
 garmin-weight-sync/**/__pycache__/
 garmin-weight-sync/dist/
 garmin-weight-sync/build/
