@@ -1,8 +1,4 @@
 
-from garmin.client import GarminClient
-from garmin.fit_generator import create_weight_fit_file
-from xiaomi.client import XiaomiClient, unmarshal_fitness_data
-from xiaomi.config import ConfigManager
 import argparse
 import sys
 import os
@@ -12,6 +8,16 @@ import datetime
 from pathlib import Path
 import time
 
+# Add src to path before importing local packages
+_SRC_DIR = str(Path(__file__).parent)
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from garmin.client import GarminClient
+from garmin.fit_generator import create_weight_fit_file
+from xiaomi.client import XiaomiClient, unmarshal_fitness_data
+from xiaomi.config import ConfigManager
+
 # Fix Windows console encoding for emoji support
 if sys.platform == "win32":
     os.environ.setdefault("PYTHONIOENCODING", "utf-8")
@@ -19,9 +25,6 @@ if sys.platform == "win32":
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-
-# Add src to path
-sys.path.append(str(Path(__file__).parent))
 
 
 # Configure logging - force reconfiguration
@@ -135,12 +138,14 @@ def main():
                     }
                 ]
             }
-            with open(args.config, 'w') as f:
+            config_path = Path(args.config)
+            config_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(config_path, 'w', encoding='utf-8') as f:
                 json.dump(template, f, indent=4)
             logger.info(f"Created template {args.config}")
             return
 
-    for user in users:
+    for user_idx, user in enumerate(users):
         username = user.get("username")
         token = user.get("token")
         model = user.get("model", "yunmai.scales.ms103")
@@ -198,7 +203,8 @@ def main():
                     display_weight_data(weights, limit=args.limit)
 
                     # Save to JSON file
-                    output_file = f"data/weight_data_{username}.json"
+                    output_file = Path("data") / f"weight_data_{username}.json"
+                    output_file.parent.mkdir(parents=True, exist_ok=True)
                     with open(output_file, 'w', encoding='utf-8') as f:
                         json.dump(weights, f, indent=2, ensure_ascii=False)
                     logger.info(f"Weight data saved to {output_file}")
@@ -252,7 +258,9 @@ def main():
                             'failed_chunks': []
                         }
 
-                        # Process each chunk
+                        # Process each chunk with a per-user Garmin client
+                        g_client = None
+                        garmin_initialized = False
                         for idx, chunk in enumerate(weight_chunks, 1):
                             # Generate filename with chunk number
                             chunk_filename = fit_output_dir / \
@@ -273,8 +281,9 @@ def main():
 
                             # Sync to Garmin if requested
                             if args.sync:
-                                # Initialize Garmin client on first sync
-                                if 'g_client' not in locals():
+                                # Initialize Garmin client once per user
+                                if not garmin_initialized:
+                                    garmin_initialized = True
                                     if garmin_config and garmin_config.get("email") and garmin_config.get("password"):
                                         g_client = GarminClient(
                                             email=garmin_config["email"],
@@ -348,8 +357,9 @@ def main():
             logger.warning(
                 f"No valid token for {username}. Please run the login tool to generate a token.")
             logger.info("Run: python src/xiaomi/login.py --config users.json")
-        logger.info("Sleep 5 seconds")
-        time.sleep( 5 )
+        if user_idx < len(users) - 1:
+            logger.info("Sleep 5 seconds")
+            time.sleep(5)
 
 if __name__ == "__main__":
     main()
