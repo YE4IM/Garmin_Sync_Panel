@@ -2,6 +2,7 @@
 手动获取小米 Token 辅助脚本
 当自动登录失败时，通过浏览器 Cookie 获取 Token
 """
+import argparse
 import json
 import sys
 import webbrowser
@@ -9,6 +10,10 @@ from pathlib import Path
 
 
 def main():
+    parser = argparse.ArgumentParser(description="手动获取小米 Token 辅助脚本")
+    parser.add_argument("--config", default="users.json", help="配置文件路径 (默认: users.json)")
+    args = parser.parse_args()
+
     print("=" * 60)
     print("  小米 Token 手动获取工具")
     print("=" * 60)
@@ -17,7 +22,7 @@ def main():
     print("请按以下步骤手动获取 Token：")
     print()
 
-    config_path = "users.json"
+    config_path = args.config
     if not Path(config_path).exists():
         print(f"错误：找不到配置文件 {config_path}")
         return

@@ -15,6 +15,14 @@ try:
 except ImportError:
     curlify = None
 
+try:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+except ImportError:
+    Cipher = None
+    algorithms = None
+
+DEFAULT_HTTP_TIMEOUT = 30
+
 _LOGGER = logging.getLogger(__name__)
 
 # Constants
@@ -217,6 +225,14 @@ class XiaomiClient:
         return m.digest()
 
     def _rc4_encrypt(self, key, data):
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+
+        if Cipher is not None and algorithms is not None:
+            # Xiaomi uses RC4-drop1024; discard the first 1024 keystream bytes
+            encryptor = Cipher(algorithms.ARC4(key), mode=None).encryptor()
+            return encryptor.update(b"\x00" * 1024 + data)[1024:]
+
         S = list(range(256))
         j = 0
         for i in range(256):
@@ -229,15 +245,12 @@ class XiaomiClient:
             j = (j + S[i]) % 256
             S[i], S[j] = S[j], S[i]
 
-        out = []
-        if isinstance(data, str):
-            data = data.encode('utf-8')
-
-        for char in data:
+        out = bytearray(len(data))
+        for idx, char in enumerate(data):
             i = (i + 1) % 256
             j = (j + S[i]) % 256
             S[i], S[j] = S[j], S[i]
-            out.append(char ^ S[(S[i] + S[j]) % 256])
+            out[idx] = char ^ S[(S[i] + S[j]) % 256]
 
         return bytes(out)
 
@@ -256,7 +269,7 @@ class XiaomiClient:
         }
 
         url = f"https://account.xiaomi.com/pass/serviceLogin?_json=true&sid={self.sid}"
-        resp = self.session.get(url, headers=headers)
+        resp = self.session.get(url, headers=headers, timeout=DEFAULT_HTTP_TIMEOUT)
 
         try:
             txt = resp.text
@@ -280,7 +293,7 @@ class XiaomiClient:
 
         auth_location = data.get("location")
         if auth_location:
-            resp2 = self.session.get(auth_location)
+            resp2 = self.session.get(auth_location, timeout=DEFAULT_HTTP_TIMEOUT)
             # Calculate time offset
             server_date = resp2.headers.get("Date")
             if server_date:
@@ -298,6 +311,9 @@ class XiaomiClient:
         }
 
     def request(self, api_url, params):
+        if not self.ssecurity:
+            raise ValueError("Missing ssecurity credential; please log in or refresh token first")
+
         base_url = "https://hlth.io.mi.com" if self.region == "cn" else f"https://{self.region}.hlth.io.mi.com"
 
         nonce = self._gen_nonce()
@@ -336,7 +352,7 @@ class XiaomiClient:
             headers["Cookie"] = cookie_str
 
         resp = self.session.post(
-            base_url + api_url, data=final_data, headers=headers)
+            base_url + api_url, data=final_data, headers=headers, timeout=DEFAULT_HTTP_TIMEOUT)
         if curlify:
             _LOGGER.debug(curlify.to_curl(resp.request))
 
@@ -431,6 +447,11 @@ class XiaomiClient:
         Legacy API method (kept for compatibility).
         It is recommended to use get_fitness_data_by_time("weight") instead.
         """
+        try:
+            uid = int(self.user_id)
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"Invalid Xiaomi user_id: {self.user_id}") from e
+
         _LOGGER.info(f"Fetching data for model: {model}...")
         ts = int(time.time() * 1000)
         all_weights = []
@@ -439,7 +460,7 @@ class XiaomiClient:
             inner_params = {
                 "param": {"endTime": 1, "beginTime": ts},
                 "model": model,
-                "uid": int(self.user_id),
+                "uid": uid,
                 "did": 0
             }
             outer_params = {
@@ -482,6 +503,10 @@ class XiaomiClient:
             all_weights.extend(weights)
 
             if len(items) < 20:
+                break
+
+            if not last_create_time or last_create_time >= ts:
+                _LOGGER.warning(f"Pagination timestamp did not advance (ts={ts}, last={last_create_time}); stopping.")
                 break
 
             ts = last_create_time

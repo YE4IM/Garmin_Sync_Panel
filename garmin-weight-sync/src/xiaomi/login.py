@@ -32,6 +32,7 @@ _LOGGER = logging.getLogger(__name__)
 SDK_VERSION = "4.2.29"
 FLAG_PHONE = 4
 FLAG_EMAIL = 8
+DEFAULT_HTTP_TIMEOUT = 30
 
 
 class AuthResult(TypedDict, total=False):
@@ -44,7 +45,8 @@ class AuthResult(TypedDict, total=False):
 
 def parse_auth_response(body: bytes) -> dict:
     """Parse Xiaomi auth response"""
-    assert body.startswith(b"&&&START&&&")
+    if not body.startswith(b"&&&START&&&"):
+        raise ValueError(f"Unexpected Xiaomi auth response: {body[:120]!r}")
     return json.loads(body[11:])
 
 
@@ -106,29 +108,37 @@ class MiCloudSync:
 
     def login_captcha(self, code: str) -> AuthResult:
         """Submit captcha code"""
-        if "flag" in self.auth and "identity_session" in self.auth:
-            return self._send_ticket(
-                self.auth["flag"], self.auth["identity_session"], code
-            )
+        try:
+            if "flag" in self.auth and "identity_session" in self.auth:
+                return self._send_ticket(
+                    self.auth["flag"], self.auth["identity_session"], code
+                )
 
-        return self.login(
-            self.auth["username"], self.auth["password"], captcha_code=code
-        )
+            return self.login(
+                self.auth["username"], self.auth["password"], captcha_code=code
+            )
+        except Exception as e:
+            return {"ok": False, "exception": e}
 
     def login_verify(self, ticket: str) -> AuthResult:
         """Verify 2FA code"""
-        flag = self.auth["flag"]
-        key = "Phone" if flag == FLAG_PHONE else "Email"
+        try:
+            flag = self.auth["flag"]
+            key = "Phone" if flag == FLAG_PHONE else "Email"
 
-        r = self.session.post(
-            f"https://account.xiaomi.com/identity/auth/verify{key}",
-            cookies={"identity_session": self.auth["identity_session"]},
-            params={"_flag": flag, "ticket": ticket, "trust": "false", "_json": "true"},
-        )
-        res1 = parse_auth_response(r.content)
-        assert res1["code"] == 0, res1
+            r = self.session.post(
+                f"https://account.xiaomi.com/identity/auth/verify{key}",
+                cookies={"identity_session": self.auth["identity_session"]},
+                params={"_flag": flag, "ticket": ticket, "trust": "false", "_json": "true"},
+                timeout=DEFAULT_HTTP_TIMEOUT,
+            )
+            res1 = parse_auth_response(r.content)
+            if res1.get("code") != 0:
+                raise ValueError(f"2FA verification failed: {res1}")
 
-        return self._get_credentials(res1)
+            return self._get_credentials(res1)
+        except Exception as e:
+            return {"ok": False, "exception": e}
 
     def _service_login(
         self, username: str, password: str, captcha_code: str = None
@@ -138,6 +148,7 @@ class MiCloudSync:
             "https://account.xiaomi.com/pass/serviceLogin",
             cookies={"sdkVersion": SDK_VERSION, "deviceId": self.device_id},
             params={"_json": "true", "sid": self.sid},
+            timeout=DEFAULT_HTTP_TIMEOUT,
         )
         res1 = parse_auth_response(r.content)
 
@@ -160,21 +171,30 @@ class MiCloudSync:
             "https://account.xiaomi.com/pass/serviceLoginAuth2",
             cookies=cookies,
             data=data,
+            timeout=DEFAULT_HTTP_TIMEOUT,
         )
         return parse_auth_response(r.content)
 
     def _get_captcha_url(self, captcha_url: str) -> dict:
         """Get captcha image"""
-        r = self.session.get("https://account.xiaomi.com" + captcha_url)
+        r = self.session.get(
+            "https://account.xiaomi.com" + captcha_url,
+            timeout=DEFAULT_HTTP_TIMEOUT,
+        )
         body = r.content
-        return {"image": body, "ick": r.cookies["ick"]}
+        ick = r.cookies.get("ick")
+        if not ick:
+            raise ValueError("Missing 'ick' cookie in captcha response")
+        return {"image": body, "ick": ick}
 
     def _get_credentials(self, data: dict) -> AuthResult:
         """Extract credentials from response"""
-        assert data.get("location"), data
+        if not data.get("location"):
+            raise ValueError(f"Missing location in auth response: {data}")
 
-        r1 = self.session.get(data["location"])
-        assert r1.content == b"ok"
+        r1 = self.session.get(data["location"], timeout=DEFAULT_HTTP_TIMEOUT)
+        if r1.content != b"ok":
+            raise ValueError(f"Unexpected location response: {r1.status_code} {r1.content[:120]!r}")
 
         self.cookies = {k: v for k, v in r1.cookies.items()}
 
@@ -190,19 +210,26 @@ class MiCloudSync:
 
     def _get_notification_url(self, notification_url: str) -> AuthResult:
         """Handle notification URL for 2FA"""
-        assert "/fe/service/identity/authStart" in notification_url, notification_url
+        if "/fe/service/identity/authStart" not in notification_url:
+            raise ValueError(f"Unexpected notification URL: {notification_url}")
         notification_url = notification_url.replace(
             "/fe/service/identity/authStart", "/identity/list"
         )
 
-        r = self.session.get(notification_url)
+        r = self.session.get(notification_url, timeout=DEFAULT_HTTP_TIMEOUT)
         res1 = parse_auth_response(r.content)
-        assert res1["code"] == 2, res1
+        if res1.get("code") != 2:
+            raise ValueError(f"Unexpected identity list response: {res1}")
 
         flag = res1["flag"]
-        assert flag in (FLAG_EMAIL, FLAG_PHONE), res1
+        if flag not in (FLAG_EMAIL, FLAG_PHONE):
+            raise ValueError(f"Unsupported 2FA flag: {flag}")
 
-        return self._send_ticket(flag, r.cookies["identity_session"])
+        identity_session = r.cookies.get("identity_session")
+        if not identity_session:
+            raise ValueError("Missing 'identity_session' cookie in 2FA response")
+
+        return self._send_ticket(flag, identity_session)
 
     def _send_ticket(
         self, flag: int, identity_session, captcha_code: str = None
@@ -214,9 +241,11 @@ class MiCloudSync:
             f"https://account.xiaomi.com/identity/auth/verify{key}",
             cookies={"identity_session": identity_session},
             params={"_flag": flag, "_json": "true"},
+            timeout=DEFAULT_HTTP_TIMEOUT,
         )
         res1 = parse_auth_response(r.content)
-        assert res1["code"] == 0, res1
+        if res1.get("code") != 0:
+            raise ValueError(f"Failed to initiate 2FA verification: {res1}")
 
         if captcha_code:
             cookies = {"identity_session": identity_session, "ick": self.auth["ick"]}
@@ -229,6 +258,7 @@ class MiCloudSync:
             f"https://account.xiaomi.com/identity/auth/send{key}Ticket",
             cookies=cookies,
             data=data,
+            timeout=DEFAULT_HTTP_TIMEOUT,
         )
         res2 = parse_auth_response(r.content)
 
@@ -239,7 +269,8 @@ class MiCloudSync:
             self.auth["ick"] = data["ick"]
             return {"ok": False, "captcha": data["image"]}
 
-        assert res2["code"] == 0, res2
+        if res2.get("code") != 0:
+            raise ValueError(f"Failed to send 2FA ticket: {res2}")
 
         return {"ok": False, "verify": res1[f"masked{key}"]}
 

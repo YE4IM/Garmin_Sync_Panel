@@ -68,7 +68,7 @@ class FilterConfigValidator:
 
         # Validate logic
         logic = filter_config.get("logic", "and")
-        if logic not in ["and", "or"]:
+        if not isinstance(logic, str) or logic.lower() not in ["and", "or"]:
             raise FilterConfigError(f"'logic' must be 'and' or 'or', got: '{logic}'")
 
     @staticmethod
@@ -149,6 +149,12 @@ class FilterConfigValidator:
 
             # Validate both values
             for i, v in enumerate(value):
+                if isinstance(v, bool):
+                    type_name = expected_type.__name__
+                    raise FilterConfigError(
+                        f"{condition_prefix}: value {i+1} must be {type_name} for field '{field}', "
+                        f"got: '{v}' (type: {type(v).__name__})"
+                    )
                 try:
                     expected_type(v)
                 except (ValueError, TypeError):
@@ -170,6 +176,12 @@ class FilterConfigValidator:
 
         else:
             # Single value validation
+            if isinstance(value, bool):
+                type_name = expected_type.__name__
+                raise FilterConfigError(
+                    f"{condition_prefix}: value must be {type_name} for field '{field}', "
+                    f"got: '{value}' (type: {type(value).__name__})"
+                )
             try:
                 expected_type(value)
             except (ValueError, TypeError):

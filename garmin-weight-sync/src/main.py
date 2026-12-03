@@ -182,7 +182,8 @@ def main():
                 # First attempt to use the new API endpoint
                 logger.info("Trying to fetch weight data using the new API...")
                 try:
-                    weights = client.get_model_weights(model)
+                    fitness_data = client.get_fitness_data_by_time(key="weight")
+                    weights = unmarshal_fitness_data(fitness_data)
                     logger.info(
                         f"Parsed and obtained {len(weights)} weight records")
                 except Exception as e:
@@ -192,18 +193,17 @@ def main():
 
                 # If no data from the new API, use the legacy API (for backward compatibility)
                 if not weights:
-                    fitness_data = client.get_fitness_data_by_time(
-                        key="weight")
                     logger.info(f"Using legacy API, model: {model}")
-                    # weights = client.get_model_weights(model)
-                    weights = unmarshal_fitness_data(fitness_data)
+                    weights = client.get_model_weights(model)
                 if weights:
                     logger.info(
                         f"Successfully retrieved {len(weights)} weight records")
                     display_weight_data(weights, limit=args.limit)
 
-                    # Save to JSON file
-                    output_file = Path("data") / f"weight_data_{username}.json"
+                    # Save to JSON file alongside output directory
+                    fit_output_dir = Path(args.output_dir)
+                    data_dir = fit_output_dir.parent if fit_output_dir.parent != Path("") else Path("data")
+                    output_file = data_dir / f"weight_data_{username}.json"
                     output_file.parent.mkdir(parents=True, exist_ok=True)
                     with open(output_file, 'w', encoding='utf-8') as f:
                         json.dump(weights, f, indent=2, ensure_ascii=False)

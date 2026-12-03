@@ -5,7 +5,7 @@
 from PyQt6.QtWidgets import (
     QWizard, QWizardPage, QVBoxLayout, QHBoxLayout, QLabel,
     QLineEdit, QComboBox, QPushButton, QRadioButton, QButtonGroup,
-    QGroupBox, QWidget, QMessageBox
+    QGroupBox, QWidget, QMessageBox, QApplication
 )
 from PyQt6.QtCore import Qt
 from typing import Optional, Dict, Any
@@ -74,7 +74,7 @@ class XiaomiPage(QWizardPage):
 
         # 提示信息
         hint_label = QLabel(
-            "提示: 您的小米账号密码将加密保存在本地配置文件中。\n"
+            "提示: 您的小米账号配置将保存在本地配置文件中，请妥善保管。\n"
             "首次同步时需要完成小米账号登录验证。"
         )
         hint_label.setWordWrap(True)
@@ -121,14 +121,18 @@ class XiaomiPage(QWizardPage):
 
         # 执行小米登录验证
         from xiaomi.login import MiCloudSync
-        from gui.auth_dialogs import CaptchaDialog, MfaDialog
 
+        micloud_sync = None
         try:
             # 创建 MiCloudSync 实例
             micloud_sync = MiCloudSync(sid="miothealth")
 
             # 尝试登录
-            result = micloud_sync.login(username, password)
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                result = micloud_sync.login(username, password)
+            finally:
+                QApplication.restoreOverrideCursor()
 
             if result.get("ok"):
                 # 登录成功,提取 token 数据并保存
@@ -186,6 +190,9 @@ class XiaomiPage(QWizardPage):
                 f"登录过程发生错误:\n{str(e)}"
             )
             return False
+        finally:
+            if micloud_sync is not None:
+                micloud_sync.close()
 
     def _handle_captcha(self, captcha_image: bytes, micloud_sync, retry_count: int = 0) -> Dict[str, Any]:
         """
@@ -418,7 +425,7 @@ class GarminPage(QWizardPage):
 
         # 提示信息
         hint_label = QLabel(
-            "提示: 您的 Garmin 账号密码将加密保存在本地配置文件中。\n"
+            "提示: 您的 Garmin 账号配置将保存在本地配置文件中，请妥善保管。\n"
             "如果启用了两步验证,首次同步时需要输入验证码。"
         )
         hint_label.setWordWrap(True)

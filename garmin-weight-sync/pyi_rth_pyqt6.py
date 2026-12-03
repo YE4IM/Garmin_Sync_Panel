@@ -12,7 +12,11 @@ os.environ['LOGFIRE_SKIP_PYDANTIC_PLUGIN'] = '1'
 os.environ['PYDANTIC_DISABLE_PYDANTIC_V2_PLUGINS'] = '1'
 
 # 延迟 patching - 只在首次调用时执行
+import inspect as _inspect_module
+
 _Patched = False
+_ORIGINAL_GETSOURCE = _inspect_module.getsource
+
 
 def _patch_inspect():
     """延迟 patching inspect 模块"""
@@ -23,12 +27,10 @@ def _patch_inspect():
 
     import inspect
 
-    _original_getsource = inspect.getsource
-
     def _patched_getsource(object):
         """修补后的 getsource，在打包环境中返回空字符串"""
         try:
-            return _original_getsource(object)
+            return _ORIGINAL_GETSOURCE(object)
         except (OSError, TypeError):
             return "# Source code not available in frozen application"
 
@@ -56,12 +58,10 @@ def _patch_inspect():
 
     inspect.getsourcefile = _patched_getsourcefile
 
-# 延迟 patching 到首次调用 inspect 时
-import inspect as _inspect_module
-_original_getsource = _inspect_module.getsource
 
 def _lazy_getsource(object):
     _patch_inspect()
-    return _inspect_module.getsource(self=object)
+    return _inspect_module.getsource(object)
+
 
 _inspect_module.getsource = _lazy_getsource

@@ -26,9 +26,12 @@ class GarminClient:
         self.email = email
         self.password = password
         self.auth_domain = auth_domain
-        self.session_dir = Path(session_dir) / email  # Segregate sessions by email
+        session_path = Path(session_dir)
+        # Avoid double-nesting email when caller already passes .../email (e.g. get_session_dir)
+        self.session_dir = session_path if session_path.name == email else session_path / email
         # Create independent Client instance to avoid conflicts with global garth singleton
         self._client = Client()
+        self._upload_session = requests.Session()
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.88 Safari/537.36",
             "origin": GARMIN_URL_DICT.get("SSO_URL_ORIGIN", "https://sso.garmin.com"),
@@ -127,9 +130,21 @@ class GarminClient:
             # Update headers with dynamic tokens from client
             headers = self.headers.copy()
             headers['Authorization'] = str(self._client.oauth2_token)
-            
-            # Using requests for the upload part as in the original code
-            response = requests.post(upload_url, headers=headers, files=fields)
+
+            response = self._upload_session.post(
+                upload_url, headers=headers, files=fields, timeout=30
+            )
+
+            # Refresh OAuth2 token once if expired
+            if response.status_code == 401 and hasattr(self._client, "refresh_oauth2"):
+                logger.info("Garmin OAuth2 token expired, refreshing and retrying upload...")
+                self._client.refresh_oauth2()
+                self.session_dir.mkdir(parents=True, exist_ok=True)
+                self._client.dump(str(self.session_dir))
+                headers['Authorization'] = str(self._client.oauth2_token)
+                response = self._upload_session.post(
+                    upload_url, headers=headers, files=fields, timeout=30
+                )
             
             if response.status_code == 202 or response.status_code == 201 :
                 logger.info(f"Successfully uploaded {file_base_name}")

@@ -2,6 +2,7 @@
 GUI 应用入口
 """
 import sys
+import argparse
 import logging
 from pathlib import Path
 from PyQt6.QtWidgets import QApplication
@@ -34,12 +35,20 @@ def main():
     app.setApplicationName("Garmin Weight Sync")
     app.setOrganizationName("GarminSync")
 
-    # 获取配置文件路径（支持命令行参数）
+    # 获取配置文件路径（支持 --config 参数或位置参数，忽略 macOS -psn_* 等系统参数）
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--config", dest="config_opt", default=None)
+    parsed_args, remaining = parser.parse_known_args(sys.argv[1:])
+
     config_path = "users.json"  # 默认配置
-    if len(sys.argv) > 1:
-        # 如果提供了命令行参数，使用第一个参数作为配置文件路径
-        config_path = sys.argv[1]
+    if parsed_args.config_opt:
+        config_path = parsed_args.config_opt
         logger.info(f"使用指定的配置文件：{config_path}")
+    else:
+        positional = [arg for arg in remaining if not arg.startswith("-")]
+        if positional:
+            config_path = positional[0]
+            logger.info(f"使用指定的配置文件：{config_path}")
 
     # 创建主窗口，传入配置文件路径
     window = MainWindow(config_path=config_path)

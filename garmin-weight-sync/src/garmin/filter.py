@@ -6,6 +6,7 @@ BMI, body fat percentage, etc.
 """
 
 import logging
+import math
 from enum import Enum
 from typing import List, Dict, Any, Optional, Union
 
@@ -80,29 +81,35 @@ def evaluate_condition(data_point: Dict, condition: Dict) -> bool:
 
     # Evaluate based on operator
     try:
+        data_num = float(data_value)
+        if math.isnan(data_num):
+            return False
+
         if operator == FilterOperator.EQ.value:
-            return abs(float(data_value) - float(value)) < 0.001
+            val_num = float(value)
+            return not math.isnan(val_num) and abs(data_num - val_num) < 0.001
 
         if operator == FilterOperator.NE.value:
-            return abs(float(data_value) - float(value)) >= 0.001
+            val_num = float(value)
+            return not math.isnan(val_num) and abs(data_num - val_num) >= 0.001
 
         if operator == FilterOperator.GT.value:
-            return float(data_value) > float(value)
+            return data_num > float(value)
 
         if operator == FilterOperator.GTE.value:
-            return float(data_value) >= float(value)
+            return data_num >= float(value)
 
         if operator == FilterOperator.LT.value:
-            return float(data_value) < float(value)
+            return data_num < float(value)
 
         if operator == FilterOperator.LTE.value:
-            return float(data_value) <= float(value)
+            return data_num <= float(value)
 
         if operator == FilterOperator.BETWEEN.value:
             if not isinstance(value, list) or len(value) != 2:
                 raise ValueError(f"'between' operator requires a list of 2 values, got: {value}")
             min_val, max_val = float(value[0]), float(value[1])
-            return min_val <= float(data_value) <= max_val
+            return min_val <= data_num <= max_val
 
         raise ValueError(f"Unsupported operator: {operator}")
 
@@ -126,7 +133,8 @@ def apply_filter(weights: List[Dict], filter_config: Dict) -> List[Dict]:
         return weights
 
     conditions = filter_config.get("conditions", [])
-    logic = filter_config.get("logic", "and").lower()
+    raw_logic = filter_config.get("logic", "and")
+    logic = raw_logic.lower() if isinstance(raw_logic, str) else ""
 
     if not conditions:
         _LOGGER.debug("Filter enabled but no conditions specified, returning all data")

@@ -4,6 +4,8 @@
 """
 import json
 import os
+import tempfile
+import threading
 from pathlib import Path
 from typing import List, Dict, Optional, Any
 from datetime import datetime
@@ -21,6 +23,7 @@ class EnhancedConfigManager:
         self.config_file = Path(config_file)
         self.config_dir = self.config_file.parent
         self.config_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
 
         self._config_data = self._load_config()
 
@@ -46,132 +49,155 @@ class EnhancedConfigManager:
             return {"users": []}
 
     def _save_config(self):
-        """保存配置文件"""
-        try:
-            with open(self.config_file, 'w', encoding='utf-8') as f:
-                json.dump(self._config_data, f, indent=4, ensure_ascii=False)
-            logger.info(f"配置已保存到: {self.config_file}")
-        except Exception as e:
-            logger.error(f"保存配置文件失败: {e}")
-            raise
+        """保存配置文件（线程安全原子写入）"""
+        with self._lock:
+            tmp_path = None
+            try:
+                self.config_dir.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{self.config_file.name}.",
+                    suffix=".tmp",
+                    dir=str(self.config_dir),
+                )
+                tmp_path = Path(tmp_name)
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump(self._config_data, f, indent=4, ensure_ascii=False)
+                os.replace(tmp_path, self.config_file)
+                logger.info(f"配置已保存到: {self.config_file}")
+            except Exception as e:
+                if tmp_path and tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+                logger.error(f"保存配置文件失败: {e}")
+                raise
 
     def get_users(self) -> List[UserModel]:
         """获取所有用户"""
-        users_data = self._config_data.get("users", [])
-        return [UserModel.from_dict(u) for u in users_data]
+        with self._lock:
+            users_data = self._config_data.get("users", [])
+            return [UserModel.from_dict(u) for u in users_data]
 
     def get_user(self, username: str) -> Optional[UserModel]:
         """获取指定用户"""
-        for user_data in self._config_data.get("users", []):
-            if user_data.get("username") == username:
-                return UserModel.from_dict(user_data)
-        return None
+        with self._lock:
+            for user_data in self._config_data.get("users", []):
+                if user_data.get("username") == username:
+                    return UserModel.from_dict(user_data)
+            return None
 
     def add_user(self, user: UserModel) -> bool:
         """添加用户"""
-        try:
-            # 检查用户是否已存在
-            if self.get_user(user.username):
-                logger.warning(f"用户已存在: {user.username}")
+        with self._lock:
+            try:
+                # 检查用户是否已存在
+                if self.get_user(user.username):
+                    logger.warning(f"用户已存在: {user.username}")
+                    return False
+
+                # 设置创建时间
+                if not user.created_at:
+                    user.created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+                # 添加用户
+                if "users" not in self._config_data:
+                    self._config_data["users"] = []
+
+                self._config_data["users"].append(user.to_dict())
+                self._save_config()
+                logger.info(f"成功添加用户: {user.username}")
+                return True
+            except Exception as e:
+                logger.error(f"添加用户失败: {e}")
                 return False
-
-            # 设置创建时间
-            if not user.created_at:
-                user.created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-            # 添加用户
-            if "users" not in self._config_data:
-                self._config_data["users"] = []
-
-            self._config_data["users"].append(user.to_dict())
-            self._save_config()
-            logger.info(f"成功添加用户: {user.username}")
-            return True
-        except Exception as e:
-            logger.error(f"添加用户失败: {e}")
-            return False
 
     def update_user(self, user: UserModel) -> bool:
         """更新用户"""
-        try:
-            users = self._config_data.get("users", [])
-            for i, u in enumerate(users):
-                if u.get("username") == user.username:
-                    users[i] = user.to_dict()
-                    self._config_data["users"] = users
-                    self._save_config()
-                    logger.info(f"成功更新用户: {user.username}")
-                    return True
+        with self._lock:
+            try:
+                users = self._config_data.get("users", [])
+                for i, u in enumerate(users):
+                    if u.get("username") == user.username:
+                        users[i] = user.to_dict()
+                        self._config_data["users"] = users
+                        self._save_config()
+                        logger.info(f"成功更新用户: {user.username}")
+                        return True
 
-            logger.warning(f"用户不存在: {user.username}")
-            return False
-        except Exception as e:
-            logger.error(f"更新用户失败: {e}")
-            return False
+                logger.warning(f"用户不存在: {user.username}")
+                return False
+            except Exception as e:
+                logger.error(f"更新用户失败: {e}")
+                return False
 
     def add_or_update_user(self, user: UserModel) -> bool:
         """添加或更新用户"""
-        existing = self.get_user(user.username)
-        if existing:
-            return self.update_user(user)
-        else:
-            return self.add_user(user)
+        with self._lock:
+            existing = self.get_user(user.username)
+            if existing:
+                return self.update_user(user)
+            else:
+                return self.add_user(user)
 
     def delete_user(self, username: str) -> bool:
         """删除用户"""
-        try:
-            users = self._config_data.get("users", [])
-            original_count = len(users)
+        with self._lock:
+            try:
+                users = self._config_data.get("users", [])
+                original_count = len(users)
 
-            # 过滤掉要删除的用户
-            users = [u for u in users if u.get("username") != username]
+                # 过滤掉要删除的用户
+                users = [u for u in users if u.get("username") != username]
 
-            if len(users) == original_count:
-                logger.warning(f"用户不存在: {username}")
+                if len(users) == original_count:
+                    logger.warning(f"用户不存在: {username}")
+                    return False
+
+                self._config_data["users"] = users
+                self._save_config()
+                logger.info(f"成功删除用户: {username}")
+                return True
+            except Exception as e:
+                logger.error(f"删除用户失败: {e}")
                 return False
-
-            self._config_data["users"] = users
-            self._save_config()
-            logger.info(f"成功删除用户: {username}")
-            return True
-        except Exception as e:
-            logger.error(f"删除用户失败: {e}")
-            return False
 
     def update_user_token(self, username: str, token_data: Dict[str, Any]) -> bool:
         """更新用户 Token"""
-        try:
-            user = self.get_user(username)
-            if not user:
-                logger.warning(f"用户不存在: {username}")
+        with self._lock:
+            try:
+                user = self.get_user(username)
+                if not user:
+                    logger.warning(f"用户不存在: {username}")
+                    return False
+
+                # 更新 Token
+                from .models import TokenData
+                user.token = TokenData(
+                    userId=token_data.get("userId", ""),
+                    passToken=token_data.get("passToken", ""),
+                    ssecurity=token_data.get("ssecurity", "")
+                )
+
+                return self.update_user(user)
+            except Exception as e:
+                logger.error(f"更新 Token 失败: {e}")
                 return False
-
-            # 更新 Token
-            from .models import TokenData
-            user.token = TokenData(
-                userId=token_data.get("userId", ""),
-                passToken=token_data.get("passToken", ""),
-                ssecurity=token_data.get("ssecurity", "")
-            )
-
-            return self.update_user(user)
-        except Exception as e:
-            logger.error(f"更新 Token 失败: {e}")
-            return False
 
     def update_last_sync(self, username: str, timestamp: Optional[str] = None) -> bool:
         """更新最后同步时间"""
-        try:
-            user = self.get_user(username)
-            if not user:
-                logger.warning(f"用户不存在: {username}")
-                return False
+        with self._lock:
+            try:
+                user = self.get_user(username)
+                if not user:
+                    logger.warning(f"用户不存在: {username}")
+                    return False
 
-            user.last_sync = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            return self.update_user(user)
-        except Exception as e:
-            logger.error(f"更新最后同步时间失败: {e}")
-            return False
+                user.last_sync = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                return self.update_user(user)
+            except Exception as e:
+                logger.error(f"更新最后同步时间失败: {e}")
+                return False
 
     def get_sync_history(self) -> List[Dict[str, Any]]:
         """获取同步历史（如果存在）"""

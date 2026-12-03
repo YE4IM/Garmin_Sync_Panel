@@ -11,7 +11,7 @@ from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QListWidget, QLabel, QStatusBar,
     QTextEdit, QMessageBox, QProgressBar, QListWidgetItem,
-    QSplitter, QFileDialog
+    QSplitter, QFileDialog, QApplication
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt6.QtGui import QIcon, QAction
@@ -335,8 +335,8 @@ class MainWindow(QMainWindow):
 
     def add_user(self):
         """添加用户"""
-        # 检查配置文件是否已加载
-        if not self.config_path or not self.config_path.exists():
+        # 检查配置文件路径是否已设置
+        if not self.config_path:
             QMessageBox.warning(
                 self,
                 "未加载配置",
@@ -508,8 +508,12 @@ class MainWindow(QMainWindow):
         else:
             self.log_message(f"❌ 用户 {username} 同步失败: {message}")
 
-        # 延迟隐藏进度条
-        QTimer.singleShot(2000, lambda: self.progress_bar.setVisible(False))
+        # 仅当所有同步任务均结束时才隐藏进度条
+        def _hide_progress_if_idle():
+            if not any(w.isRunning() for w in self.sync_workers.values()):
+                self.progress_bar.setVisible(False)
+
+        QTimer.singleShot(2000, _hide_progress_if_idle)
 
         # 重新加载用户列表（更新最后同步时间）
         QTimer.singleShot(1000, self.load_users)
@@ -616,6 +620,15 @@ class MainWindow(QMainWindow):
             """
         )
 
+    def _stop_all_workers_gracefully(self):
+        """优雅停止所有正在运行的同步线程"""
+        self.orchestrator.stop_sync()
+        for worker in list(self.sync_workers.values()):
+            if worker.waiting_for_input:
+                worker.provide_input({"success": False, "error": "已取消", "mfa_code": ""})
+            if worker.isRunning():
+                worker.wait(5000)
+
     def closeEvent(self, event):
         """关闭事件"""
         # 检查是否有正在进行的同步
@@ -628,11 +641,7 @@ class MainWindow(QMainWindow):
             )
 
             if reply == QMessageBox.StandardButton.Yes:
-                # 停止所有同步
-                for worker in self.sync_workers.values():
-                    if worker.isRunning():
-                        worker.terminate()
-                        worker.wait()
+                self._stop_all_workers_gracefully()
                 event.accept()
             else:
                 event.ignore()
@@ -653,11 +662,7 @@ class MainWindow(QMainWindow):
             if reply == QMessageBox.StandardButton.No:
                 return
 
-            # 停止所有同步任务
-            for worker in self.sync_workers.values():
-                if worker.isRunning():
-                    worker.terminate()
-                    worker.wait()
+            self._stop_all_workers_gracefully()
             self.sync_workers.clear()
 
         # 打开文件选择对话框
@@ -749,7 +754,7 @@ class MainWindow(QMainWindow):
         details = progress.details
         action = details.get("action")
 
-        logger.info(f"[DEBUG] handle_user_input_request 被调用, action={action}, details={details}")
+        logger.debug(f"handle_user_input_request: action={action}, username={progress.username}")
 
         if action == "xiaomi_login":
             # 直接在主线程中处理登录(同步方式)
@@ -764,9 +769,9 @@ class MainWindow(QMainWindow):
 
     def _handle_xiaomi_login(self, username: str, details: Dict[str, Any]) -> Dict[str, Any]:
         """处理小米登录(在主线程中同步执行)"""
+        micloud_sync = None
         try:
             from xiaomi.login import MiCloudSync
-            from gui.auth_dialogs import CaptchaDialog, MfaDialog
 
             username_param = details.get("username")
             password_param = details.get("password")
@@ -780,8 +785,11 @@ class MainWindow(QMainWindow):
             # 创建 MiCloudSync 实例
             micloud_sync = MiCloudSync(sid="miothealth")
 
-            # 尝试登录
-            result = micloud_sync.login(username_param, password_param)
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                result = micloud_sync.login(username_param, password_param)
+            finally:
+                QApplication.restoreOverrideCursor()
 
             if result.get("ok"):
                 # 登录成功,提取 token 数据
@@ -812,6 +820,9 @@ class MainWindow(QMainWindow):
                 "success": False,
                 "error": str(e)
             }
+        finally:
+            if micloud_sync is not None:
+                micloud_sync.close()
 
     def _show_captcha_dialog_sync(self, username: str, captcha_image: bytes, micloud_sync, retry_count: int = 0) -> Dict[str, Any]:
         """显示验证码对话框(同步版本,返回结果)"""
@@ -955,7 +966,7 @@ class MainWindow(QMainWindow):
 
             if result_code == 1:  # Accepted
                 mfa_code = dialog.get_mfa_code()
-                logger.info(f"[DEBUG] 用户输入的 MFA 验证码: {mfa_code}")
+                logger.debug("用户已提交 Garmin MFA 验证码")
                 return {
                     "mfa_code": mfa_code
                 }

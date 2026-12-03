@@ -4,6 +4,7 @@
 """
 import logging
 import datetime
+import threading
 from typing import Generator, Optional, List, Dict, Any
 from pathlib import Path
 
@@ -34,7 +35,8 @@ class SyncOrchestrator:
         """
         self.config_path = config_path
         self.config_mgr = EnhancedConfigManager(config_path)
-        self._should_stop = False
+        self._stop_events: Dict[str, threading.Event] = {}
+        self._stop_lock = threading.Lock()
 
     def reload_config(self, new_config_path: str):
         """
@@ -80,9 +82,11 @@ class SyncOrchestrator:
         Yields:
             SyncProgress: 同步进度信息
         """
-        try:
-            self._should_stop = False
+        stop_event = threading.Event()
+        with self._stop_lock:
+            self._stop_events[username] = stop_event
 
+        try:
             # 获取用户配置
             user = self.get_user(username)
             if not user:
@@ -223,17 +227,48 @@ class SyncOrchestrator:
                 username=username
             )
 
+            # 计算增量同步起始时间（上次同步前 24 小时，避免边界遗漏）
+            start_time = 1
+            if user.last_sync:
+                try:
+                    last_dt = datetime.datetime.strptime(user.last_sync, "%Y-%m-%d %H:%M:%S")
+                    start_time = max(1, int(last_dt.timestamp()) - 86400)
+                except ValueError:
+                    start_time = 1
+
             weights = []
             try:
-                # 尝试新 API
-                weights = xiaomi_client.get_model_weights(user.model)
+                # 优先尝试新 API（支持 Zeeplife 导入数据及增量时间范围）
+                try:
+                    fitness_data = xiaomi_client.get_fitness_data_by_time(
+                        key="weight", start_time=start_time
+                    )
+                    weights = unmarshal_fitness_data(fitness_data)
+                except Exception as e:
+                    logger.warning(f"新 API 获取数据失败，回退旧 API: {e}")
 
                 if not weights:
                     # 回退到旧 API
-                    fitness_data = xiaomi_client.get_fitness_data_by_time(key="weight")
-                    weights = unmarshal_fitness_data(fitness_data)
+                    legacy_weights = xiaomi_client.get_model_weights(user.model)
+                    if start_time > 1:
+                        weights = [
+                            w for w in legacy_weights
+                            if w.get("Timestamp", 0) >= start_time
+                        ]
+                    else:
+                        weights = legacy_weights
 
                 if not weights:
+                    if user.last_sync:
+                        yield SyncProgress(
+                            stage="completed",
+                            current=100,
+                            total=100,
+                            message="✅ 暂无新的体重数据需要同步",
+                            timestamp=datetime.datetime.now().strftime("%H:%M:%S"),
+                            username=username
+                        )
+                        return
                     yield SyncProgress(
                         stage="error",
                         current=0,
@@ -345,13 +380,12 @@ class SyncOrchestrator:
 
                 # 通过 input_callback 获取 MFA 验证码
                 def get_mfa_code():
-                    logger.info(f"[DEBUG] get_mfa_code 被调用，正在请求用户输入...")
+                    logger.debug("请求用户输入 Garmin MFA 验证码")
                     mfa_result = input_callback({
                         "action": "garmin_mfa",
                         "username": username,
                         "email": user.garmin.email
                     })
-                    logger.info(f"[DEBUG] 收到 MFA 结果: {mfa_result}")
                     return mfa_result.get("mfa_code", "")
 
                 login_success = garmin_client.login_for_ui(get_mfa_code)
@@ -375,12 +409,13 @@ class SyncOrchestrator:
                 'success': 0,
                 'failed': 0,
                 'duplicate': 0,
+                'skipped': 0,
                 'failed_chunks': []
             }
 
             # 阶段 4: 逐个处理和上传
             for idx, chunk in enumerate(weight_chunks, 1):
-                if self._should_stop:
+                if stop_event.is_set():
                     yield SyncProgress(
                         stage="stopped",
                         current=0,
@@ -395,7 +430,7 @@ class SyncOrchestrator:
 
                 yield SyncProgress(
                     stage="generating",
-                    current=60 + (idx * 30 // total_chunks),
+                    current=min(90, 60 + (idx * 30 // total_chunks)),
                     total=100,
                     message=f"📝 生成 FIT 文件: 批次 {idx}/{total_chunks}",
                     timestamp=datetime.datetime.now().strftime("%H:%M:%S"),
@@ -417,19 +452,22 @@ class SyncOrchestrator:
                 )
 
                 if not created_path:
-                    upload_results['failed'] += 1
-                    upload_results['failed_chunks'].append({
-                        'chunk': idx,
-                        'filename': str(chunk_filename),
-                        'error': 'Failed to generate FIT file',
-                        'records': len(chunk)
-                    })
+                    upload_results['skipped'] += 1
+                    yield SyncProgress(
+                        stage="generating",
+                        current=min(90, 60 + (idx * 30 // total_chunks)),
+                        total=100,
+                        message=f"⏭️ 批次 {idx}/{total_chunks} 无有效记录（可能已被过滤），跳过",
+                        timestamp=datetime.datetime.now().strftime("%H:%M:%S"),
+                        username=username,
+                        details={"chunk": idx, "status": "SKIPPED"}
+                    )
                     continue
 
                 # 上传到 Garmin
                 yield SyncProgress(
                     stage="uploading",
-                    current=60 + (idx * 30 // total_chunks),
+                    current=min(90, 60 + (idx * 30 // total_chunks)),
                     total=100,
                     message=f"⬆️ 上传批次 {idx}/{total_chunks} 到 Garmin...",
                     timestamp=datetime.datetime.now().strftime("%H:%M:%S"),
@@ -443,7 +481,7 @@ class SyncOrchestrator:
                     upload_results['success'] += 1
                     yield SyncProgress(
                         stage="uploading",
-                        current=60 + ((idx + 1) * 30 // total_chunks),
+                        current=min(95, 60 + (idx * 30 // total_chunks)),
                         total=100,
                         message=f"✅ 批次 {idx}/{total_chunks} 上传成功",
                         timestamp=datetime.datetime.now().strftime("%H:%M:%S"),
@@ -454,7 +492,7 @@ class SyncOrchestrator:
                     upload_results['duplicate'] += 1
                     yield SyncProgress(
                         stage="uploading",
-                        current=60 + ((idx + 1) * 30 // total_chunks),
+                        current=min(95, 60 + (idx * 30 // total_chunks)),
                         total=100,
                         message=f"ℹ️ 批次 {idx}/{total_chunks} 数据已存在",
                         timestamp=datetime.datetime.now().strftime("%H:%M:%S"),
@@ -471,7 +509,7 @@ class SyncOrchestrator:
                     })
                     yield SyncProgress(
                         stage="uploading",
-                        current=60 + ((idx + 1) * 30 // total_chunks),
+                        current=min(95, 60 + (idx * 30 // total_chunks)),
                         total=100,
                         message=f"❌ 批次 {idx}/{total_chunks} 上传失败: {status}",
                         timestamp=datetime.datetime.now().strftime("%H:%M:%S"),
@@ -479,10 +517,9 @@ class SyncOrchestrator:
                         details={"chunk": idx, "status": status}
                     )
 
-            # 完成
-            self.config_mgr.update_last_sync(username)
-
+            # 仅在没有失败批次时更新最后同步时间
             if upload_results['failed'] == 0:
+                self.config_mgr.update_last_sync(username)
                 yield SyncProgress(
                     stage="completed",
                     current=100,
@@ -513,8 +550,18 @@ class SyncOrchestrator:
                 timestamp=datetime.datetime.now().strftime("%H:%M:%S"),
                 username=username
             )
+        finally:
+            with self._stop_lock:
+                self._stop_events.pop(username, None)
 
-    def stop_sync(self):
+    def stop_sync(self, username: Optional[str] = None):
         """停止同步"""
-        self._should_stop = True
+        with self._stop_lock:
+            if username is not None:
+                ev = self._stop_events.get(username)
+                if ev:
+                    ev.set()
+            else:
+                for ev in self._stop_events.values():
+                    ev.set()
         logger.info("已设置停止标志")
